@@ -118,7 +118,7 @@ python tools/convert_legacy.py path/to/CitadelCharacter.ini --out sentinel-impor
 | `/sentinel list` | List your alerts and their numbers |
 | `/sentinel test 2` | Preview alert number 2 |
 
-## What to expect from the preview
+## Compatibility and validation
 
 The addon has automated rule, SDK adapter, persistence, import, audio-data, speech-process, and UI checks, plus rendered UI verification. CI builds and tests native Windows x64, Linux x64, and macOS arm64 packages. **Live gameplay and audible output acceptance on actual Linux and Mac systems are still needed.**
 
