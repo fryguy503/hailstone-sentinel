@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.0-preview.8
+
+- Declare `Me`, `Spawn`, and `Spell` as optional TLOs for Server Management review. Sentinel can run without any TLO grants.
+
 ## 1.0.0-preview.7
 
 - Split grouped timer pane background opacity from each timer row's opacity. **Pane background opacity (%)** fades the background and title strip.

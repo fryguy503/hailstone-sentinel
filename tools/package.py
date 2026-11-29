@@ -10,9 +10,11 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
-DEFAULT_VERSION = "1.0.0-preview.7"
+DEFAULT_VERSION = "1.0.0-preview.8"
 PLATFORMS = {"windows-x64": ".dll", "linux-x64": ".so", "macos-arm64": ".dylib"}
 FIELDS = ("name", "kind", "version", "author", "description", "min_client", "caps")
+OPTIONAL_FIELDS = ("required_tlos", "suggested_tlos", "notes")
+TLO_DEPENDENCIES = {"required_tlos": "none", "suggested_tlos": "Me,Spawn,Spell"}
 CAPABILITIES = ("read", "commands", "target", "actions", "move", "chat", "events", "ui",
                 "packets", "extend", "login", "net", "web")
 REPOSITORY = "https://github.com/fryguy503/hailstone-sentinel"
@@ -27,8 +29,7 @@ def _check_version(version):
 def _manifest_text(metadata, records, absolute=False):
     lines = ["hailstone-addon 1"]
     lines += [f"{key} {metadata[key]}" for key in FIELDS]
-    if "notes" in metadata:
-        lines.append(f"notes {metadata['notes']}")
+    lines += [f"{key} {metadata[key]}" for key in OPTIONAL_FIELDS if key in metadata]
     for platform, size, digest, filename in sorted(records):
         asset = f"{REPOSITORY}/releases/download/v{metadata['version']}/{filename}" if absolute else filename
         lines.append(f"package {platform} {size} {digest} {asset}")
@@ -59,7 +60,7 @@ def package(build, version, platform, out):
     data = archive.read_bytes()
     metadata = {"name": "sentinel", "kind": "plugin", "version": version, "author": "Fryguy",
                 "description": "Personal alerts for health, buffs, combat and chat.",
-                "min_client": "0.7.0-beta", "caps": "read,commands,events,ui"}
+                "min_client": "0.7.0-beta", "caps": "read,commands,events,ui", **TLO_DEPENDENCIES}
     record = (platform, len(data), hashlib.sha256(data).hexdigest(), archive.name)
     manifest = out / "hailstone-addon.txt"
     manifest.write_text(_manifest_text(metadata, [record]), encoding="utf-8", newline="\n")
@@ -95,7 +96,7 @@ def _read_manifest(path):
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise ValueError("Invalid package SHA-256")
             records.append((platform, int(size), digest, filename))
-        elif key in FIELDS or key == "notes":
+        elif key in FIELDS or key in OPTIONAL_FIELDS:
             if key in metadata:
                 raise ValueError(f"Duplicate metadata field: {key}")
             metadata[key] = value

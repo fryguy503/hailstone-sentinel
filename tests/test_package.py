@@ -47,6 +47,8 @@ class Packaging(unittest.TestCase):
             lines = manifest.read_text().splitlines()
             self.assertEqual(lines[0], "hailstone-addon 1")
             self.assertIn("caps read,commands,events,ui", lines)
+            self.assertIn("required_tlos none", lines)
+            self.assertIn("suggested_tlos Me,Spawn,Spell", lines)
             record = next(line for line in lines if line.startswith("package ")).split()
             self.assertEqual(int(record[2]), len(original))
             self.assertEqual(record[3], hashlib.sha256(original).hexdigest())
@@ -83,7 +85,10 @@ class Packaging(unittest.TestCase):
             other, _ = pack.merge(list(reversed(inputs)), base / "reordered")
             self.assertEqual(original, other.read_bytes())
             root = pack.write_root_manifest(manifest, base / "root-manifest.txt")
-            root_records = [line.split() for line in root.read_text().splitlines() if line.startswith("package ")]
+            root_lines = root.read_text().splitlines()
+            self.assertIn("required_tlos none", root_lines)
+            self.assertIn("suggested_tlos Me,Spawn,Spell", root_lines)
+            root_records = [line.split() for line in root_lines if line.startswith("package ")]
             for record in root_records:
                 self.assertTrue(record[4].startswith(pack.REPOSITORY + "/releases/download/v1.0.0-preview.4/"))
                 self.assertEqual(record[2:4], next(item[2:4] for item in records if item[1] == record[1]))
