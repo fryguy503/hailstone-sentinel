@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.0
+
+- Publish Sentinel's first full release for Windows x64, Linux x64, and macOS Apple Silicon with a signed Hailstone add-on manifest.
+
 ## 1.0.0-preview.8
 
 - Declare `Me`, `Spawn`, and `Spell` as optional TLOs for Server Management review. Sentinel can run without any TLO grants.

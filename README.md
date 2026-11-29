@@ -18,7 +18,7 @@ Starter kits now use a compact, searchable list:
 4. Open **Sentinel alerts** from the game menu, or type `/sentinel`.
 5. Choose **Starter kits**, customize an alert, and press **Preview** before saving.
 
-Packages are available for **Windows x64**, **Linux x64**, and **macOS Apple Silicon (arm64, macOS 13.3 or newer)**, for Hailstone **0.7.0-beta or newer** using SDK ABI 3. The addon manager chooses your platform automatically. The addon manifest is unsigned; the Mac library is ad-hoc signed and is not notarized. If Hailstone cannot find a preview release automatically, paste that release's tag link from the repository's Releases page. Use Hailstone's Plugins controls to keep the plugin enabled for your character.
+Packages are available for **Windows x64**, **Linux x64**, and **macOS Apple Silicon (arm64, macOS 13.3 or newer)**, for Hailstone **0.7.0-beta or newer** using SDK ABI 3. The addon manager chooses your platform automatically and verifies the signed release manifest. The Mac library uses an ad-hoc signature and ships without notarization. Use Hailstone's Plugins controls to keep the plugin enabled for your character.
 
 ## Make it yours
 
