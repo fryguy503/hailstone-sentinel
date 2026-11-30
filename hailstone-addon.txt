@@ -1,15 +1,15 @@
 hailstone-addon 1
 name sentinel
 kind plugin
-version 1.0.0
+version 1.0.1
 author Fryguy
 description Personal alerts for health, buffs, combat and chat.
 min_client 0.7.0-beta
 caps read,commands,events,ui
 required_tlos none
 suggested_tlos Me,Spawn,Spell
-package linux-x64 465260 c5921638f5def3fca8c63209c5fc9299ae11a51a3de894f9a936cec3a37c452f https://github.com/fryguy503/hailstone-sentinel/releases/download/v1.0.0/sentinel-1.0.0-linux-x64.zip
-package macos-arm64 343957 786505a5cfbd9399be081d5f9b048eb5ad8d09652242999d726b106282fd5293 https://github.com/fryguy503/hailstone-sentinel/releases/download/v1.0.0/sentinel-1.0.0-macos-arm64.zip
-package windows-x64 408563 08a32cc7b288978c576d64b1d192dd7b9f72a3ddcba157752cef76f3d36523f7 https://github.com/fryguy503/hailstone-sentinel/releases/download/v1.0.0/sentinel-1.0.0-windows-x64.zip
+package linux-x64 470400 b25b5a4503763f3dc82919dc07ad9a388f5bf1bae9c2b109eec2ad184da802a0 https://github.com/fryguy503/hailstone-sentinel/releases/download/v1.0.1/sentinel-1.0.1-linux-x64.zip
+package macos-arm64 350016 d61bd1a5dbf3f5b2cce398aeef531d860582306c6c6abd626c91a8baae110ccc https://github.com/fryguy503/hailstone-sentinel/releases/download/v1.0.1/sentinel-1.0.1-macos-arm64.zip
+package windows-x64 412964 5c71315eecec2e8b4510af2dbb8f725b5414350c88ecf7e6b82eb3ed81b0d759 https://github.com/fryguy503/hailstone-sentinel/releases/download/v1.0.1/sentinel-1.0.1-windows-x64.zip
 key e610769e0eb17b1e8666f5b7359ac7c5d3a743944d2ee939c2256ad8fd198c5d
-signature 5f9cfd989ba8cd6d7ac9f2ae2cd0f60e0326985b9c31b6c9f3587087ccb22e7de9a2b32ed98ab4f3c7c83d2dc50eee57c27240fa333d0e582ec3c0b6d627590e
+signature 2c5f7e40fa461af8de26aef1ade526c2004279132ffade4cc626a8f1b98b52a8ba42194140f06f77041869674a70d2c8a56d1d6c5e871f86efd33da07fe1fb0e
