@@ -98,8 +98,11 @@ struct Fixture {
     std::vector<std::string> chat, errors;
     fs::path root;
     std::string character = "Alice";
+    std::string server_override;
     std::thread::id ui_thread = std::this_thread::get_id();
     bool loaded = false;
+    bool profile_available = true;
+    size_t profile_queries = 0, buff_reads = 0;
     uint64_t time = 1000;
 
     Fixture() {
@@ -170,8 +173,10 @@ struct Fixture {
         };
         api.character_config_dir = [](void* h, char* out, size_t cap) {
             auto& f = of(h); f.same_thread();
-            if (!f.player.in_zone || f.character.empty()) return 0;
-            const auto dir = f.root / f.character; fs::create_directories(dir); return copy_text(dir.string(), out, cap);
+            ++f.profile_queries;
+            if (!f.player.in_zone || f.character.empty() || !f.profile_available) return 0;
+            const auto dir = f.server_override.empty() ? f.root / f.character : f.root / f.server_override / f.character;
+            fs::create_directories(dir); return copy_text(dir.string(), out, cap);
         };
         api.get_player = [](void* h, HailstonePlayer* out) { auto& f = of(h); f.same_thread(); *out = f.player; return 1; };
         api.get_spawn = [](void* h, uint32_t id, HailstoneSpawn* out) {
@@ -193,6 +198,7 @@ struct Fixture {
         };
         api.get_buff = [](void* h, uint32_t index, HailstoneBuff* out) {
             auto& f = of(h); f.same_thread();
+            ++f.buff_reads;
             if (index >= f.player.buff_slots || f.failed_buff_slots.count(index)) return 0;
             const auto found = f.buffs.find(index);
             *out = {}; out->size = sizeof(*out);
@@ -276,7 +282,7 @@ void actions_and_persistence() {
     Fixture f; f.start();
     check(f.commands.count("/sentinel") + f.commands.count("sentinel") == 1, "one Sentinel command registered");
     for (const char* name : {"state", "action", "save", "preview", "export", "inspect", "import", "settings",
-         "timer_save", "timer_action", "timer_layout"})
+         "timer_save", "timer_action", "timer_layout", "ui_status", "hud", "ui_time"})
         check(f.functions.count(name) == 1, std::string("UI API available: ") + name);
     const size_t initial = f.count();
     const auto saved = f.save(low_health_rule());
@@ -812,6 +818,88 @@ void timers_auto_dismiss_after_completion_rules() {
     check(read().at("dismiss_after") == 2, "the per-timer hide delay survives reload");
 }
 
+void ui_snapshots_change_when_visible_content_changes() {
+    Fixture f;
+    f.start();
+    auto status = [&] { return f.call("ui_status").get<uint64_t>(); };
+    check((status() % 4) == 1, "first-use UI exposes only the library");
+    check(f.action("hide").value("ok", false), "close the library");
+    const auto idle = status();
+    f.player.cur_hp -= 10;
+    f.tick();
+    check(idle == status() && idle % 4 == 0, "idle UI flags and version do not change with ordinary player updates");
+
+    auto preview = low_health_rule();
+    preview["duration"] = 1;
+    check(f.call("preview", Json::array({preview})).value("ok", false), "show a banner without opening the library");
+    const auto banner = status();
+    const auto hud = f.call("hud");
+    check(banner % 4 == 2 && banner != idle && hud.at("overlays").size() == 1 && !hud.contains("catalog") &&
+        !hud.contains("history") && !hud.contains("presets") && !hud.contains("alerts"), "HUD emits a narrow snapshot");
+    check(hud.at("overlays").front().at("expires") == f.time + 1000 && f.call("ui_time") == f.time,
+        "banner expiration and UI clock use the same milliseconds");
+    f.tick();
+    check(status() % 4 == 0 && status() != banner && f.call("hud").at("overlays").empty(), "expired banner invalidates cached HUD");
+    const auto history = status();
+    check(f.action("clear_history").value("ok", false) && status() != history, "cleared activity invalidates the library snapshot");
+    const auto clean = status();
+    check(!f.action("test", "unknown").value("ok", true) && status() != clean, "new error invalidates the library snapshot");
+
+    const Json definition = {{"name", "Deadline"}, {"duration", 1}, {"dismiss_after", 1}, {"color", "cyan"},
+        {"warning_at", 0}, {"warning_color", "yellow"}, {"critical_at", 0}, {"critical_color", "red"}};
+    const auto timer = f.call("timer_save", Json::array({definition}));
+    check(timer.value("ok", false), "save a timer for HUD deadline checks");
+    const auto id = timer.at("id").get<std::string>();
+    check(f.call("hud").at("timers").empty(), "unstarted timer definitions stay out of the HUD");
+    check(f.call("timer_action", Json::array({"start", id})).value("ok", false), "start the timer in-game");
+    const auto active = status();
+    check(active % 4 == 2 && f.call("hud").at("timers").front().at("deadline") == f.time + 1000 &&
+        f.state().at("timers").front().at("deadline") == f.time + 1000, "started timer publishes a shared deadline");
+    f.tick();
+    check(status() == active && f.call("hud").at("timers").front().at("finished") == true,
+        "the stable deadline identifies Done while the timer is still visible");
+    f.tick();
+    check(status() % 4 == 0 && status() != active, "automatic dismissal invalidates cached HUD rows");
+
+    check(f.call("settings", Json::array({{{"overlay_locked", false}}})).value("ok", false) && status() % 4 == 2,
+        "unlocked banner positioning exposes its placeholder");
+    check(f.action("show").value("ok", false) && status() % 4 == 3, "both surfaces may be visible");
+    const auto shown = status();
+    f.stop(); f.start();
+    check(status() % 4 == 3 && status() != shown, "reload invalidates snapshots even when surface visibility is unchanged");
+}
+
+void idle_observation_avoids_unused_host_reads() {
+    Fixture f;
+    f.player.buff_slots = 8;
+    f.start();
+    check(f.profile_queries == 1 && f.buff_reads == 0, "idle Sentinel skips buff slots and repeated character directory lookups");
+    check(f.save(low_health_rule()).value("ok", false), "save an alert unrelated to buffs");
+    f.tick();
+    check(f.profile_queries == 1 && f.buff_reads == 0, "unrelated alerts do not require buff data");
+    const Json rule = {{"event", "buff_missing"}, {"subject", "Ward"}, {"zone_id", 3}, {"message", "Ward missing"}};
+    check(f.save(rule).value("ok", false), "save a zone-scoped buff alert");
+    f.tick();
+    check(f.buff_reads == 0, "zone-scoped alerts outside the current zone do not require buff data");
+    f.player.zone_id = 3;
+    OnZoned();
+    check(f.profile_queries == 2 && f.buff_reads == 8, "zone entry rechecks profile and samples required buff data");
+    check(f.action("off").value("ok", false), "pause active alert evaluation");
+    f.tick();
+    check(f.buff_reads == 8, "paused alerts do not poll buff data");
+
+    const auto original_profile = f.state().at("timer_profile");
+    OnBeginZone(); f.player.in_zone = 0; SetGameState(GAMESTATE_LOGGINGIN);
+    f.server_override = "OtherServer";
+    f.profile_available = false;
+    f.player.in_zone = 1; SetGameState(GAMESTATE_INGAME); OnZoned();
+    const auto unresolved_queries = f.profile_queries;
+    f.profile_available = true;
+    f.tick();
+    check(f.profile_queries == unresolved_queries + 1 && f.state().at("timer_profile") != original_profile && f.count() == 0,
+        "reconnect retries an unavailable directory and isolates the same character name on another server");
+}
+
 void chat_can_start_a_timer_and_complete_a_second_rule() {
     Fixture f;
     f.start();
@@ -899,6 +987,8 @@ int main() {
         timer_bars_save_layout_and_keep_independent_deadlines();
         timer_group_visibility_migrates_and_persists();
         timers_auto_dismiss_after_completion_rules();
+        ui_snapshots_change_when_visible_content_changes();
+        idle_observation_avoids_unused_host_reads();
         chat_can_start_a_timer_and_complete_a_second_rule();
         std::cout << "Plugin integration checks passed: " << checks << '\n';
         return 0;

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Share a lightweight visibility check between the manager and HUD and reuse their data between changes. This cuts idle UI time and Lua allocations in Modern and Gamepad.
+- Keep active banners and timers updating from their deadlines. Skip buff reads when no active rule needs them and avoid repeated character settings directory lookups.
+
 ## 1.0.0
 
 - Publish Sentinel's first full release for Windows x64, Linux x64, and macOS Apple Silicon with a signed Hailstone add-on manifest.

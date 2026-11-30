@@ -62,6 +62,8 @@ function ui.GetWindowSize() return table.unpack(rects[current_window],3,4) end
 function ui.CalcTextSize(text) return #text*8,18 end
 local io={width=1280,height=800,uiScale=1}
 function ui.GetIO() return io end
+local frames=0
+function ui.GetFrameCount() return frames end
 function ui.Button(label) return hit(label) end
 function ui.SmallButton(label) return hit(label) end
 function ui.Selectable(label) labels[#labels+1]=label;return hit(label) end
@@ -135,7 +137,7 @@ local rule={id='one',name='Low health',enabled=true,event='health_below',categor
 local state={open=true,enabled=true,in_zone=true,character='Tester',zone_id=1,zone_name='qeynos',alerts={rule},
  catalog={{id='health_below',label='Health is low',help='Watch health',group='Survival',threshold_label='Health (%)'}},
  presets={rule},history={{name='Low health',message='Heal',time='10:00',test=true,color='red'}},
- overlays={{message='Heal Tester now!',color='red',size=3,remaining=2,duration=4}},
+ overlays={{message='Heal Tester now!',color='red',size=3,remaining=2,duration=4,expires=3000}},
  overlay_locked=true,overlay_x=.5,overlay_y=.22,quiet=false,audio_available=true,speech_available=false,
  sounds={'bell.wav'},config_path='settings/config.json'}
 local pet={};for k,v in pairs(rule) do pet[k]=v end
@@ -191,13 +193,12 @@ function p.timer_layout(id,x,y,width,height,minimized)
 end
 eq={Plugin=function() return p end}
 assert(loadfile(arg[1] or 'ui/modern/sentinel.lua'))()
-local frames=0
 local function frame(button,combo)
+  frames=frames+1
   labels={};fields={};texts={};text_opacity={};drawn_windows={};click=button;click_combo=combo;windows.Sentinel();windows['Sentinel overlay']()
   assert(colors==0,'leaked colors '..colors);assert(vars==0,'leaked styles '..vars);assert(depth==0,'leaked windows '..depth)
   assert(clip_depth==0,'leaked clips '..clip_depth)
   if button then assert(click==nil,'button not reached: '..button) end
-  frames=frames+1
 end
 frame();frame('  Low health##one');frame('Edit alert');frame('Preview');frame('Cancel edits')
 for _,kind in ipairs({'buff','debuff'}) do
@@ -379,4 +380,34 @@ state.in_zone=false;frame();state.in_zone=true;frame()
 assert(fields['##threshold'],'zoning keeps drafts that reference timers')
 state.timer_profile='profile-three';frame()
 assert(not fields['##threshold'],'changing characters closes drafts that reference their timers')
+
+-- A native bridge token lets both callbacks reuse their snapshots across frames.
+local token,ms=0,1000
+local status_calls,state_calls,hud_calls,clock_calls,provider_calls=0,0,0,0,0
+function p.ui_status() status_calls=status_calls+1;return token end
+function p.state() state_calls=state_calls+1;return state end
+function p.hud() hud_calls=hud_calls+1;return state end
+function p.ui_time() clock_calls=clock_calls+1;return ms end
+function eq.Plugin() provider_calls=provider_calls+1;return p end
+assert(loadfile(arg[1] or 'ui/modern/sentinel.lua'))()
+state.open=false
+frame();frame()
+assert(state_calls==0 and hud_calls==0 and clock_calls==0 and status_calls==2 and provider_calls==1,
+  'idle callbacks share one status call and skip every snapshot and clock')
+state.open,token=true,5
+frame();frame()
+assert(state_calls==1 and hud_calls==0 and status_calls==4,'steady open manager reuses its snapshot')
+local live={id='timed',name='Timed',duration=12,deadline=12100,run_duration=12,color='green',x=.4,y=.3,width=280,height=74,
+  warning_at=0,critical_at=0}
+state.open,state.in_zone,state.timers,state.timers_grouped=false,true,{live},false
+state.overlays={{message='Active banner',size=2,duration=12,expires=12100}}
+token=10
+frame()
+assert(texts['0:12'] and texts['Active banner'] and clock_calls==1,'timers and banners share a native clock sample')
+ms=11101;frame();assert(texts['0:01'],'cached timer uses the live deadline')
+ms=12100;state.overlays={};token=14;frame()
+assert(texts.Done and not texts['Active banner'] and hud_calls==2,'banner expires and completed timer stays visible')
+token=16;frame();assert(not drawn_windows['Timed###SentinelTimer-timed'],'idle status hides the timer without a snapshot')
+token=18;state.overlays={{message='New banner',size=2,duration=4,expires=16100}};state.timers={};frame()
+assert(texts['New banner'] and hud_calls==3,'new HUD work wakes the idle callback')
 print('UI flow check passed: '..frames..' main/overlay frames; balanced styles and windows.')

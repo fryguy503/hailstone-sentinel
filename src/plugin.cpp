@@ -36,8 +36,11 @@ std::unique_ptr<Audio> audio;
 fs::path folder;
 fs::path window_preferences;
 bool open=false, delivering=false, initialized=false, load_failed=false;
+bool profile_pending = true;
 uint64_t revision=0, last_poll=0, next_id=0;
+uint64_t ui_revision = 0, next_overlay_expiry = 0;
 uint64_t timer_profile = 0, next_timer_id = 0;
+bool ui_sound_available = false, ui_speech_available = false;
 struct TimerRun {
     uint64_t deadline;
     int duration;
@@ -67,11 +70,18 @@ void say(const std::string& text) {
     try {host->write_chat(host->host,("[Sentinel] "+text).c_str(),0x65ddd1);}catch(...){delivering=false;throw;}
     delivering=false;
 }
-Json failure(const std::string& message) {error=message;return {{"ok",false},{"error",message}};}
-Json success() {error.clear();return {{"ok",true}};}
+Json failure(const std::string& message) {
+    if (error != message) { error = message; ++ui_revision; }
+    return {{"ok",false},{"error",message}};
+}
+Json success() {
+    if (!error.empty()) { error.clear(); ++ui_revision; }
+    return {{"ok",true}};
+}
 void log_error(const char* where) noexcept {
     try {throw;}catch(const std::exception& ex){error=std::string(where)+": "+ex.what();}
     catch(...){error=std::string(where)+": unexpected error";}
+    ++ui_revision;
     try {if(host&&host->log)host->log(host->host,3,error.c_str());}catch(...){}
 }
 std::optional<double> percent(double cur,double maximum) {
@@ -256,6 +266,7 @@ void load_window_preferences() {
 Json set_window_open(bool value) {
     // Honor the click immediately even if the preference cannot be written.
     open=value;
+    ++ui_revision;
     if(!save_window_preferences())return {{"ok",false},{"error",window_error}};
     return success();
 }
@@ -266,21 +277,28 @@ bool persist() {
         const auto text=engine.config.dump(2);
         if(text.size()>max_config_bytes)throw std::runtime_error("Settings exceed 1 MiB");
         write_atomic(folder/"config.json",text);
-        ++revision;error.clear();return true;
+        ++revision;++ui_revision;error.clear();return true;
     } catch(const std::exception& ex){error=ex.what();return false;}
 }
 template<typename Fn> Json change(Fn fn) {
     const auto previous=engine.config;
-    try{fn();if(!persist()){engine.config=previous;return failure(error);}return success();}
+    try{fn();if(!persist()){engine.config=previous;++ui_revision;return failure(error);}return success();}
     catch(const std::exception& ex){engine.config=previous;return failure(ex.what());}
 }
-void cancel_activity() {engine.reset();buff_types.clear();overlays.clear();if(audio)audio->cancel();}
+void clear_overlays() {
+    if (!overlays.empty()) {
+        overlays.clear();
+        next_overlay_expiry = 0;
+        ++ui_revision;
+    }
+}
+void cancel_activity() {engine.reset();buff_types.clear();clear_overlays();if(audio)audio->cancel();}
 void select_timer_profile(const fs::path& next) {
     if (next == folder) return;
     timer_runs.clear();
     ++timer_profile;
 }
-void load_for(const fs::path& next) {
+void load_for(const fs::path& next, const std::string& character) {
     select_timer_profile(next);
     cancel_activity();history.clear();folder=next;load_failed=false;error.clear();
     engine.config=defaults();presentation_defaults(engine.config);
@@ -296,34 +314,67 @@ void load_for(const fs::path& next) {
         }
         fs::create_directories(folder/"Sounds");
         sounds=Audio::files(folder/"Sounds");
-        status="Watching "+snapshot.character+". Settings save automatically.";
+        status="Watching "+character+". Settings save automatically.";
     }catch(const std::exception& ex){load_failed=true;error="Cannot read settings: "+std::string(ex.what());}
     const auto& timers = engine.config.at("timers");
     std::erase_if(timer_runs, [&](const auto& run) {
         return std::none_of(timers.begin(), timers.end(), [&](const Json& timer) { return timer.at("id") == run.first; });
     });
     ++revision;
+    ++ui_revision;
 }
-void refresh_snapshot() {
+void refresh_snapshot(bool check_profile = false) {
     Snapshot next;
     HailstonePlayer player{};player.size=sizeof player;
     if(!host||!host->get_player||!host->get_player(host->host,&player)||!player.in_zone) {
-        if(snapshot.in_zone)cancel_activity();snapshot=next;return;
+        if (snapshot.in_zone) cancel_activity();
+        if (snapshot.in_zone || !snapshot.character.empty()) ++ui_revision;
+        snapshot=next;return;
     }
     next.in_zone=true;next.alive=player.cur_hp>0&&player.stand_state!=120;
     next.zone_id=player.zone_id;next.character=player.name;next.target_id=player.target_id;next.pet_id=player.pet_id;
-    if(next.zone_id!=snapshot.zone_id||next.character!=snapshot.character)buff_types.clear();
+    const bool changed_character = snapshot.character != next.character;
+    const bool changed_zone = snapshot.zone_id != next.zone_id;
+    if (changed_zone || changed_character) buff_types.clear();
+    if (!snapshot.in_zone || changed_character || changed_zone) ++ui_revision;
     next.hp=percent(static_cast<double>(player.cur_hp),static_cast<double>(player.max_hp));
     next.mana=percent(player.cur_mana,player.max_mana);next.endurance=percent(player.cur_endurance,player.max_endurance);
-    const auto& alerts=engine.config["alerts"];
-    const bool need_entities=std::any_of(alerts.begin(),alerts.end(),[](const auto& a){
-        const auto e=a.value("event",std::string{});
-        return a.value("enabled",false)&&(e=="player_health_below"||e=="player_mana_below"||e=="pet_health_below"||
-            e=="target_health_below"||e=="group_health_below"||e=="spawn_appears"||e=="player_appears"||e=="target_cast");});
+    // Hailstone resolves and creates this connection-scoped directory on request.
+    if ((check_profile || profile_pending || !snapshot.in_zone || changed_character || changed_zone) &&
+        HAILSTONE_HOST_HAS(host, character_config_dir)) {
+        char path[4096]{};
+        const int n = host->character_config_dir(host->host, path, sizeof path);
+        profile_pending = n <= 0 || static_cast<size_t>(n) >= sizeof path;
+        if (!profile_pending) {
+            const auto next_folder = fs::path(std::u8string(path, path + n));
+            if (changed_character || folder != next_folder) load_for(next_folder, next.character);
+        } else if (changed_character) {
+            select_timer_profile({});
+            folder.clear();engine.config=defaults();presentation_defaults(engine.config);cancel_activity();
+            history.clear();sounds.clear();status="Waiting for the character settings folder.";
+        }
+    }
+    bool need_entities = false, need_distance = false, need_mana = false, need_cast = false;
+    bool need_durations = false, need_buff_types = false, need_buffs = false;
+    if (next.alive && engine.config.at("enabled").get<bool>()) {
+        for (const auto& alert : engine.config.at("alerts")) {
+            const auto zone = alert.at("zone_id").get<uint32_t>();
+            if (!alert.at("enabled").get<bool>() || (zone && zone != next.zone_id)) continue;
+            const auto& event = alert.at("event").get_ref<const std::string&>();
+            need_entities |= event == "player_health_below" || event == "player_mana_below" || event == "pet_health_below" ||
+                event == "target_health_below" || event == "group_health_below" || event == "spawn_appears" ||
+                event == "player_appears" || event == "target_cast";
+            need_distance |= event == "spawn_appears" || event == "player_appears";
+            need_mana |= event == "player_mana_below";
+            need_cast |= event == "target_cast";
+            need_durations |= event == "buff_fading";
+            need_buff_types |= event == "buff_received" || event == "debuff_received";
+            need_buffs |= event == "buff_missing";
+        }
+    }
+    need_buffs |= need_durations || need_buff_types;
     HailstoneSpawn self{};self.size=sizeof self;
-    const bool have_self=need_entities&&host->get_spawn&&host->get_spawn(host->host,player.spawn_id,&self);
-    const bool need_mana=std::any_of(alerts.begin(),alerts.end(),[](const auto& a){return a.value("enabled",false)&&a.value("event",std::string{})=="player_mana_below";});
-    const bool need_cast=std::any_of(alerts.begin(),alerts.end(),[](const auto& a){return a.value("enabled",false)&&a.value("event",std::string{})=="target_cast";});
+    const bool have_self=need_distance&&host->get_spawn&&host->get_spawn(host->host,player.spawn_id,&self);
     if(need_entities&&host->next_spawn) {
         uint32_t after=0;
         for(size_t count=0;count<16384;++count) {
@@ -336,12 +387,16 @@ void refresh_snapshot() {
                 e.distance=std::sqrt(dx*dx+dy*dy+dz*dz);
             } else e.distance=std::numeric_limits<double>::infinity();
             if(spawn.hp_percent<=100)e.hp=spawn.hp_percent;
-            const auto base="${Spawn[id "+std::to_string(spawn.id)+"].";
-            if(need_mana&&!e.npc)e.mana=number(parse(base+"PctMana}"));
-            if(need_cast&&spawn.id==player.target_id) {
-                const auto id=number(parse(base+"Casting.ID}"));
-                if(id&&*id>0&&*id<4294967295.0)e.cast_id=static_cast<uint32_t>(*id);
-                if(e.cast_id)e.cast_name=parse(base+"Casting.Name}");
+            const bool read_mana = need_mana && !e.npc;
+            const bool read_cast = need_cast && spawn.id == player.target_id;
+            if (read_mana || read_cast) {
+                const auto base="${Spawn[id "+std::to_string(spawn.id)+"].";
+                if (read_mana) e.mana=number(parse(base+"PctMana}"));
+                if (read_cast) {
+                    const auto id=number(parse(base+"Casting.ID}"));
+                    if(id&&*id>0&&*id<4294967295.0)e.cast_id=static_cast<uint32_t>(*id);
+                    if(e.cast_id)e.cast_name=parse(base+"Casting.Name}");
+                }
             }
             next.entities.push_back(std::move(e));
         }
@@ -349,8 +404,6 @@ void refresh_snapshot() {
     // MQ indexes Buff and Song as separate compact occupied lists, not raw slots.
     // Enumerate numeric indexes and spell IDs to avoid interpolating spell names.
     std::map<uint32_t,std::optional<double>> durations;
-    const bool need_durations=std::any_of(alerts.begin(),alerts.end(),[](const auto& a){
-        return a.value("enabled",false)&&a.value("event",std::string{})=="buff_fading";});
     if(need_durations)for(const auto* kind:{"Buff","Song"}) {
         const auto count=number(parse(std::string("${Me.Count")+(std::string(kind)=="Buff"?"Buffs}":"Songs}")));
         const auto n=count?static_cast<unsigned>(std::clamp(*count,0.0,512.0)):0;
@@ -361,13 +414,10 @@ void refresh_snapshot() {
                 durations[static_cast<uint32_t>(*spell)]=number(parse(base+"Duration.TotalSeconds}"));
         }
     }
-    const bool need_buff_types=std::any_of(alerts.begin(),alerts.end(),[](const auto& a){
-        const auto event=a.value("event",std::string{});
-        return a.value("enabled",false)&&(event=="buff_received"||event=="debuff_received");});
     // get_buff succeeds for empty slots too. A failed read must not make an
     // existing effect appear removed, then newly received on the next poll.
-    next.buffs_complete=host->get_buff&&player.buff_slots>0&&player.buff_slots<=512;
-    if(host->get_buff)for(uint32_t i=0;i<std::min(player.buff_slots,512u);++i) {
+    next.buffs_complete=need_buffs&&host->get_buff&&player.buff_slots>0&&player.buff_slots<=512;
+    if(need_buffs&&host->get_buff)for(uint32_t i=0;i<std::min(player.buff_slots,512u);++i) {
         HailstoneBuff b{};b.size=sizeof b;
         if(!host->get_buff(host->host,i,&b)){next.buffs_complete=false;continue;}
         if(!b.spell_id)continue;
@@ -390,19 +440,7 @@ void refresh_snapshot() {
         if(const auto it=durations.find(b.spell_id);it!=durations.end())buff.seconds=it->second;
         next.buffs.push_back(std::move(buff));
     }
-    const bool changed_character=snapshot.character!=next.character;
     snapshot=std::move(next);
-    if(HAILSTONE_HOST_HAS(host,character_config_dir)) {
-        char path[4096]{};const int n=host->character_config_dir(host->host,path,sizeof path);
-        if(n>0&&static_cast<size_t>(n)<sizeof path) {
-            const auto next_folder=fs::path(std::u8string(path,path+n));
-            if(changed_character||folder!=next_folder)load_for(next_folder);
-        } else if(changed_character) {
-            select_timer_profile({});
-            folder.clear();engine.config=defaults();presentation_defaults(engine.config);cancel_activity();
-            history.clear();sounds.clear();status="Waiting for the character settings folder.";
-        }
-    }
 }
 Json* find_timer(const std::string& id) {
     auto& timers = engine.config["timers"];
@@ -417,6 +455,7 @@ void start_timer(const Json& timer, uint64_t now, bool preview = false) {
     }
     const int duration = timer.at("duration").get<int>();
     timer_runs[id] = {now + static_cast<uint64_t>(duration) * 1000, duration, std::nullopt, preview};
+    ++ui_revision;
 }
 void sample_timers(uint64_t now) {
     if (!snapshot.in_zone) return;
@@ -431,7 +470,7 @@ void sample_timers(uint64_t now) {
 }
 void dismiss_finished_timers(uint64_t now) {
     if (!snapshot.in_zone) return;
-    std::erase_if(timer_runs, [now](const auto& entry) {
+    const auto removed = std::erase_if(timer_runs, [now](const auto& entry) {
         const auto& [id, run] = entry;
         if (run.deadline > now) return false;
         const Json* timer = find_timer(id);
@@ -439,6 +478,22 @@ void dismiss_finished_timers(uint64_t now) {
         const int delay = timer->at("dismiss_after").get<int>();
         return delay > 0 && now - run.deadline >= static_cast<uint64_t>(delay) * 1000;
     });
+    if (removed) ++ui_revision;
+}
+void update_overlay_expiry() {
+    next_overlay_expiry = 0;
+    for (const auto& overlay : overlays) {
+        const auto expires = overlay.at("expires").get<uint64_t>();
+        if (next_overlay_expiry == 0 || expires < next_overlay_expiry) next_overlay_expiry = expires;
+    }
+}
+void expire_overlays(uint64_t now) {
+    if (next_overlay_expiry == 0 || now < next_overlay_expiry) return;
+    overlays.erase(std::remove_if(overlays.begin(), overlays.end(), [now](const Json& overlay) {
+        return overlay.at("expires").get<uint64_t>() <= now;
+    }), overlays.end());
+    update_overlay_expiry();
+    ++ui_revision;
 }
 std::string clock_text() {
     const auto t=std::time(nullptr);std::tm tm{};
@@ -459,11 +514,13 @@ void deliver(const Fired& f) {
     history.push_back({{"id",f.id},{"name",f.name},{"message",f.message},{"at",f.at},
         {"time",clock_text()},{"test",f.test},{"color",f.alert.value("color",std::string("cyan"))}});
     while(history.size()>100)history.erase(history.begin());
+    ++ui_revision;
     if(f.alert.value("overlay",true)) {
         const double duration=f.alert.value("duration",3.0);
         overlays.push_back({{"message",f.message},{"name",f.name},{"color",f.alert.value("color",std::string("cyan"))},
             {"size",f.alert.value("size",1)},{"duration",duration},{"expires",now_ms()+static_cast<uint64_t>(duration*1000)}});
         while(overlays.size()>4)overlays.erase(overlays.begin());
+        update_overlay_expiry();
     }
     if(audio&&!engine.config.value("quiet",false))audio->enqueue(f,folder/"Sounds");
 }
@@ -510,9 +567,10 @@ void validate_rule(const Json& a) {
     if(!a.value("chat",false)&&!a.value("overlay",false)&&!a.value("sound",false)&&!a.value("speech",false)&&timer_id.empty())
         throw std::runtime_error("Choose at least one result: banner, chat, sound, speech, or timer bar.");
 }
-enum class Ui {State,Action,Save,Preview,Export,Inspect,Import,Settings,TimerSave,TimerAction,TimerLayout};
+enum class Ui {State,Action,Save,Preview,Export,Inspect,Import,Settings,TimerSave,TimerAction,TimerLayout,
+    UiStatus,Hud,UiTime};
 constexpr std::array ui_names = {"state", "action", "save", "preview", "export", "inspect", "import", "settings",
-    "timer_save", "timer_action", "timer_layout"};
+    "timer_save", "timer_action", "timer_layout", "ui_status", "hud", "ui_time"};
 std::string bounded_string(const char* s,size_t maximum=max_bytes) {
     if(!s)return {};
     size_t len=0;while(len<=maximum&&s[len])++len;
@@ -589,7 +647,7 @@ Json timer_action(const std::string& op, const std::string& id) {
         return success();
     }
     if (op == "stop") {
-        timer_runs.erase(id);
+        if (timer_runs.erase(id)) ++ui_revision;
         return success();
     }
     if (op == "delete") {
@@ -648,20 +706,61 @@ void output(HailstoneOut* out,const Json& j) {
         else if(j.is_string()){v.kind=HAILSTONE_STRING;v.s=j.get_ref<const std::string&>().c_str();}
         host->out_value(host->host,out,&v);}
 }
+bool show_timer_hud() {
+    if (!snapshot.in_zone || timer_runs.empty()) return false;
+    if (!engine.config.at("timers_grouped").get<bool>()) return true;
+    const auto& pane = engine.config.at("timer_group_layout");
+    return !pane.at("minimized").get<bool>() || pane.at("title_bar").get<bool>();
+}
+uint64_t ui_status() {
+    if (next_overlay_expiry != 0) expire_overlays(now_ms());
+    if (open) {
+        const bool sound_available = audio && audio->sound_available();
+        const bool speech_available = audio && audio->speech_available();
+        if (sound_available != ui_sound_available || speech_available != ui_speech_available) {
+            ui_sound_available = sound_available;
+            ui_speech_available = speech_available;
+            ++ui_revision;
+        }
+    }
+    const bool hud_visible = !overlays.empty() || !engine.config.at("overlay_locked").get<bool>() || show_timer_hud();
+    return ui_revision * 4 + (open ? 1 : 0) + (hud_visible ? 2 : 0);
+}
+void timer_reading(Json& timer, const TimerRun* run, uint64_t now) {
+    const bool running = run && run->deadline > now;
+    timer["running"] = running;
+    timer["finished"] = run && !running;
+    timer["remaining"] = running ? (run->deadline - now) / 1000.0 : 0.0;
+    timer["run_duration"] = run ? run->duration : timer.at("duration").get<int>();
+    if (run) timer["deadline"] = run->deadline;
+}
+Json hud() {
+    const auto now = now_ms();
+    expire_overlays(now);
+    Json timers = Json::array();
+    if (show_timer_hud()) {
+        for (const auto& definition : engine.config.at("timers")) {
+            const auto run = timer_runs.find(definition.at("id").get_ref<const std::string&>());
+            if (run == timer_runs.end()) continue;
+            auto& timer = timers.emplace_back(definition);
+            timer_reading(timer, &run->second, now);
+        }
+    }
+    return {{"timer_profile", std::to_string(timer_profile)}, {"in_zone", snapshot.in_zone},
+        {"overlays", overlays}, {"overlay_locked", engine.config.at("overlay_locked")},
+        {"overlay_x", engine.config.at("overlay_x")}, {"overlay_y", engine.config.at("overlay_y")},
+        {"timers_locked", engine.config.at("timers_locked")}, {"timers_grouped", engine.config.at("timers_grouped")},
+        {"timer_group_layout", engine.config.at("timer_group_layout")}, {"timers", std::move(timers)}};
+}
 Json state() {
     const auto now=now_ms();
-    overlays.erase(std::remove_if(overlays.begin(),overlays.end(),[&](const auto& o){return o["expires"].template get<uint64_t>()<=now;}),overlays.end());
+    expire_overlays(now);
     Json showing=overlays;for(auto& o:showing)o["remaining"]=(o["expires"].get<uint64_t>()-now)/1000.0;
     Json result=engine.config;
     result["timer_profile"] = std::to_string(timer_profile);
     for (auto& timer : result["timers"]) {
         const auto run = timer_runs.find(timer.at("id").get_ref<const std::string&>());
-        const bool started = run != timer_runs.end();
-        const bool running = started && run->second.deadline > now;
-        timer["running"] = running;
-        timer["finished"] = started && !running;
-        timer["remaining"] = running ? (run->second.deadline - now) / 1000.0 : 0.0;
-        timer["run_duration"] = started ? run->second.duration : timer.at("duration").get<int>();
+        timer_reading(timer, run == timer_runs.end() ? nullptr : &run->second, now);
     }
     result["open"]=open;result["in_zone"]=snapshot.in_zone;result["character"]=snapshot.character;
     result["zone_id"]=snapshot.zone_id;
@@ -685,8 +784,8 @@ Json preview_rule(const Json& rule) {
 Json action(const std::string& op,const std::string& id) {
     if(op=="show")return set_window_open(true);
     if(op=="hide")return set_window_open(false);
-    if(op=="clear_history"){history.clear();return success();}
-    if(op=="rescan_sounds"){sounds=Audio::files(folder/"Sounds");return success();}
+    if(op=="clear_history"){if(!history.empty()){history.clear();++ui_revision;}return success();}
+    if(op=="rescan_sounds"){sounds=Audio::files(folder/"Sounds");++ui_revision;return success();}
     if(op=="test") {const auto* a=find(id);if(!a)return failure("Alert not found");return preview_rule(*a);}
     if(op=="on"||op=="off"||op=="toggle") {
         const auto r=change([&]{engine.config["enabled"]=op=="toggle"?!engine.config.value("enabled",true):op=="on";});
@@ -710,6 +809,9 @@ Json action(const std::string& op,const std::string& id) {
 }
 Json ui_call(Ui kind,const HailstoneArgs* args) {
     if(kind==Ui::State)return state();
+    if(kind==Ui::UiStatus)return ui_status();
+    if(kind==Ui::Hud)return hud();
+    if(kind==Ui::UiTime)return now_ms();
     if (kind == Ui::TimerSave || kind == Ui::TimerAction || kind == Ui::TimerLayout) {
         if (!snapshot.in_zone || folder.empty()) return failure("Enter the world to use character timer bars.");
         if (kind == Ui::TimerSave) return save_timer(arg(args, 0));
@@ -792,14 +894,18 @@ HAILSTONE_API void InitializePlugin() noexcept {
         if(initialized)return;
         initialized=true;engine=Engine();presentation_defaults(engine.config);folder.clear();snapshot={};
         timer_runs.clear(); ++timer_profile;
-        history.clear();overlays.clear();error.clear();load_failed=false;last_poll=0;
+        // The UI script can survive a DLL replacement in the same folder.
+        const auto generation = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        ui_revision = std::max(ui_revision + 1, static_cast<uint64_t>(generation));
+        history.clear();clear_overlays();error.clear();load_failed=false;profile_pending=true;last_poll=0;
         load_window_preferences();
 #ifndef SENTINEL_NO_AUDIO
         audio=std::make_unique<sentinel::Audio>();
 #endif
         host->add_command(host->host,"/sentinel",command,nullptr);
         static std::array kinds = {Ui::State, Ui::Action, Ui::Save, Ui::Preview, Ui::Export, Ui::Inspect, Ui::Import,
-            Ui::Settings, Ui::TimerSave, Ui::TimerAction, Ui::TimerLayout};
+            Ui::Settings, Ui::TimerSave, Ui::TimerAction, Ui::TimerLayout, Ui::UiStatus, Ui::Hud, Ui::UiTime};
         static_assert(kinds.size() == ui_names.size());
         for (size_t i = 0; i < kinds.size(); ++i) host->add_ui_function(host->host, ui_names[i], ui_dispatch, &kinds[i]);
         if(host->add_menu)host->add_menu(host->host,"Sentinel alerts","/sentinel");
@@ -825,9 +931,9 @@ HAILSTONE_API int OnIncomingChat(const char* line,uint32_t color) noexcept {
         for(const auto& f:engine.chat(snapshot,text,color,now_ms()))deliver(f);}
     catch(...){log_error("Chat");}return 0;
 }
-HAILSTONE_API void OnBeginZone() noexcept {try{cancel_activity();snapshot.in_zone=false;}catch(...){log_error("Zone");}}
-HAILSTONE_API void OnZoned() noexcept {try{last_poll=0;refresh_snapshot();}catch(...){log_error("Zone");}}
-HAILSTONE_API void SetGameState(int state) noexcept {try{if(state!=GAMESTATE_INGAME){cancel_activity();snapshot={};}else last_poll=0;}catch(...){log_error("Game state");}}
+HAILSTONE_API void OnBeginZone() noexcept {try{cancel_activity();if(snapshot.in_zone)++ui_revision;snapshot.in_zone=false;}catch(...){log_error("Zone");}}
+HAILSTONE_API void OnZoned() noexcept {try{last_poll=0;refresh_snapshot(true);}catch(...){log_error("Zone");}}
+HAILSTONE_API void SetGameState(int state) noexcept {try{if(state!=GAMESTATE_INGAME){cancel_activity();if(snapshot.in_zone||!snapshot.character.empty())++ui_revision;snapshot={};}else last_poll=0;}catch(...){log_error("Game state");}}
 #ifdef SENTINEL_TESTING
 extern "C" void sentinel_test_time(uint64_t ms) {test_now=ms;}
 #endif

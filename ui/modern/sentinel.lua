@@ -38,15 +38,73 @@ local COLORS = {
 }
 local SIZES = {{0,"Small"},{1,"Medium"},{2,"Large"},{3,"Extra large"},{4,"Huge"}}
 local TONES = {{"chime","Chime"},{"alert","Alert"},{"critical","Critical"},{"question","Question"},{"default","Default"}}
+local NO_ROWS = {}
+local WHITE = {1,1,1}
+local DARK = {0.08,0.09,0.11}
+local BANNER_SIZES = {16,20,26,34,44}
+local BANNER_HEIGHTS = {22,26,32,40,50}
+local GAMEPAD_COLORS = {
+  {"Text","text"},{"TextDisabled","dim","muted"},{"WindowBg","window"},{"PopupBg","popup"},
+  {"ChildBg","window"},{"Border","edge","border"},{"FrameBg","raised","frame"},
+  {"FrameBgHovered","hover","frameHover"},{"FrameBgActive","selected","frameActive"},
+  {"Button","raised","frame"},{"ButtonHovered","selected","frameHover"},{"ButtonActive","accent"},
+  {"Header","selected","frameActive"},{"HeaderHovered","hover","frameHover"},{"HeaderActive","selected","frameActive"},
+  {"CheckMark","accent"},{"SliderGrab","accent"},{"SliderGrabActive","accent"},{"TitleBg","window"},
+  {"TitleBgActive","titleActive"},{"Separator","edge","separator"},{"TextSelectedBg","selected","frameActive"},
+}
 local P, st
+local status_frame, status, legacy_state, main_version, hud_version, hud_state
+local clock_frame, now
+local watchlist
 local tab, selected, draft, search = "library", nil, nil, ""
 local category, notice, notice_bad = "All categories", "", false
 local share_in, share_out, inspected, delete_id = "", "", nil, nil
 local preset_search, preset_category, preset_selected = "", "All categories", nil
 local overlay_dragged = false
 local overlay_height,overlay_signature
+local active_timers, banner_height = NO_ROWS, 0
 local timer_draft, timer_remove, timer_profile, timer_group_alpha_draft
 local timer_layouts = {}
+
+local function poll_ui()
+  local frame=ui.GetFrameCount()
+  if status_frame~=frame then
+    status_frame=frame
+    if not P then
+      local plugin=eq.Plugin("sentinel")
+      if plugin then
+        -- The host creates a closure for each member lookup on the plugin proxy.
+        P={state=plugin.state,ui_status=plugin.ui_status,hud=plugin.hud,ui_time=plugin.ui_time,
+          action=plugin.action,save=plugin.save,preview=plugin.preview,export=plugin.export,
+          inspect=plugin.inspect,import=plugin.import,settings=plugin.settings,
+          timer_save=plugin.timer_save,timer_action=plugin.timer_action,timer_layout=plugin.timer_layout}
+      end
+    end
+    status=P and P.ui_status and P.ui_status()
+    if type(status)~="number" then status=nil end
+    -- Supports a loose UI file paired with a pre-optimization Sentinel DLL.
+    legacy_state=not status and P and P.state() or nil
+  end
+  return status,legacy_state
+end
+
+local function clock_now()
+  local frame=ui.GetFrameCount()
+  if clock_frame~=frame then clock_frame,now=frame,P.ui_time() end
+  return now
+end
+
+local function update_timers(timers)
+  local sampled
+  for _,timer in ipairs(timers or NO_ROWS) do
+    if timer.deadline then
+      sampled=sampled or clock_now()
+      timer.remaining=math.max(0,timer.deadline-sampled)/1000
+      timer.running=timer.remaining>0
+      timer.finished=not timer.running
+    end
+  end
+end
 
 local function copy(t)
   local r = {}; for k,v in pairs(t or {}) do r[k] = type(v)=="table" and copy(v) or v end; return r
@@ -77,6 +135,8 @@ local function visible_label(value)
   return value:gsub("#+",function(marks) return ("# "):rep(#marks):sub(1,-2) end)
 end
 local function result(r,success)
+  -- A button in the manager can change the HUD before its callback runs.
+  status_frame=nil
   if r and r.ok then notice,notice_bad = success or "Saved.",false; return true end
   notice,notice_bad = (r and r.error) or "Sentinel could not complete this action.",true; return false
 end
@@ -135,26 +195,21 @@ local function setstyles()
   elseif T then
     -- Same live Gamepad tokens as lib/window.lua, with ordinary resizable geometry.
     local c=T.C or T.color
-    local colors={Text=c.text,TextDisabled=c.dim or c.muted,WindowBg=c.window,
-      PopupBg=c.popup,ChildBg=c.window,Border=c.edge or c.border,
-      FrameBg=c.raised or c.frame,FrameBgHovered=c.hover or c.frameHover,
-      FrameBgActive=c.selected or c.frameActive,Button=c.raised or c.frame,
-      ButtonHovered=c.selected or c.frameHover,ButtonActive=c.accent,
-      Header=c.selected or c.frameActive,HeaderHovered=c.hover or c.frameHover,
-      HeaderActive=c.selected or c.frameActive,CheckMark=c.accent,SliderGrab=c.accent,
-      SliderGrabActive=c.accent,TitleBg=c.window,TitleBgActive=c.titleActive,
-      Separator=c.edge or c.separator,TextSelectedBg=c.selected or c.frameActive}
-    for name,c1 in pairs(colors) do if ui.Col[name] then nc=nc+push_color(ui.Col[name],c1) end end
+    for _,entry in ipairs(GAMEPAD_COLORS) do
+      local slot=ui.Col[entry[1]]
+      if slot then nc=nc+push_color(slot,c[entry[2]] or c[entry[3]]) end
+    end
   end
   ui.PushStyleVar(ui.StyleVar.WindowPadding,12*scale,9*scale)
   ui.PushStyleVar(ui.StyleVar.FramePadding,8*scale,4*scale)
   ui.PushStyleVar(ui.StyleVar.ItemSpacing,7*scale,4*scale)
   nv=3
   if T and T.C then
-    local function px(n) return T.px and T.px(n) or n*scale end
-    ui.PushStyleVar(ui.StyleVar.WindowRounding,px(18))
-    ui.PushStyleVar(ui.StyleVar.FrameRounding,px(10))
-    ui.PushStyleVar(ui.StyleVar.ChildRounding,px(10))
+    local px=T.px
+    local small=px and px(10) or 10*scale
+    ui.PushStyleVar(ui.StyleVar.WindowRounding,px and px(18) or 18*scale)
+    ui.PushStyleVar(ui.StyleVar.FrameRounding,small)
+    ui.PushStyleVar(ui.StyleVar.ChildRounding,small)
     nv=nv+3
   end
   return nc,nv
@@ -350,48 +405,59 @@ local function editor()
   end
 end
 
+local function prepare_watchlist()
+  local cats={{"All categories","All categories"}}; local seen={}
+  local ordered,groups={},{}
+  for _,a in ipairs(st.alerts or NO_ROWS) do
+    local c=a.category or "Personal"
+    if not seen[c] then seen[c]=true; cats[#cats+1]={c,c} end
+    local section,subsection=a.section or "",a.subsection or ""
+    local key=table.concat({a.category or "",section,subsection},"\t")
+    local group=groups[key] or (#ordered+1)
+    groups[key]=group
+    ordered[#ordered+1]={alert=a,group=group,name=(a.name or ""):lower(),
+      heading=c..(section~="" and " / "..section or "")..(subsection~="" and " / "..subsection or ""),
+      haystack=table.concat({a.name or "",a.category or "",section,subsection,event_for(a.event).label or ""}," "):lower(),
+      button=(a.enabled and "  " or "[off] ")..(a.name or "Untitled").."##"..tostring(a.id)}
+  end
+  table.sort(ordered,function(a,b)
+    if a.group~=b.group then return a.group<b.group end
+    return a.name<b.name
+  end)
+  watchlist={alerts=st.alerts,catalog=st.catalog,categories=cats,ordered=ordered}
+end
+
 local function library_list(w,h)
+  if not main_version or not watchlist or watchlist.alerts~=st.alerts or watchlist.catalog~=st.catalog then
+    prepare_watchlist()
+  end
   ui.BeginChild("##librarylist",w,h,true)
   tint(C.accent,"YOUR WATCHLIST")
   search=textfield("##search",search,"Search alerts, events, or sections")
-  local cats={{"All categories","All categories"}}; local seen={}
-  for _,a in ipairs(st.alerts or {}) do
-    local c=a.category or "Personal"; if not seen[c] then seen[c]=true; cats[#cats+1]={c,c} end
-  end
-  category=combo("##categories",cats,category)
+  category=combo("##categories",watchlist.categories,category)
   gap(3)
   if primary("+ New alert",-1) then newdraft() end
   gap(6); line()
   local found,lastgroup=0,nil
-  local ordered,groups={},{}
-  local function groupkey(a) return table.concat({a.category or "",a.section or "",a.subsection or ""},"\t") end
-  for _,a in ipairs(st.alerts or {}) do
-    ordered[#ordered+1]=a
-    local key=groupkey(a); if not groups[key] then groups[key]=#ordered end
-  end
-  table.sort(ordered,function(a,b)
-    local ag,bg=groups[groupkey(a)],groups[groupkey(b)]
-    if ag~=bg then return ag<bg end
-    return (a.name or ""):lower()<(b.name or ""):lower()
-  end)
-  for _,a in ipairs(ordered) do
-    local hay=table.concat({a.name or "",a.category or "",a.section or "",a.subsection or "",event_for(a.event).label or ""}," "):lower()
-    if (category=="All categories" or a.category==category) and hay:find(search:lower(),1,true) then
+  local needle=search:lower()
+  for _,row in ipairs(watchlist.ordered) do
+    local a=row.alert
+    if (category=="All categories" or a.category==category) and row.haystack:find(needle,1,true) then
       found=found+1
-      local group=(a.category or "Personal")..(a.section~="" and a.section and (" / "..a.section) or "")
-      if a.subsection and a.subsection~="" then group=group.." / "..a.subsection end
-      if group~=lastgroup then gap(7); muted(group); lastgroup=group end
+      if row.heading~=lastgroup then gap(7); muted(row.heading); lastgroup=row.heading end
       local is_selected=selected==a.id and not draft
       local pushed=push_color(ui.Col.Text,a.enabled and C.text or C.muted)
-      if ui.Selectable((a.enabled and "  " or "[off] ")..(a.name or "Untitled").."##"..tostring(a.id),is_selected,0,0,23*scale) then
+      if ui.Selectable(row.button,is_selected,0,0,23*scale) then
         if not draft then selected=a.id end
       end
       if pushed>0 then ui.PopStyleColor(pushed) end
-      hint(description(a)..(draft and "\nFinish or cancel your edits before selecting another alert." or ""))
+      if ui.IsItemHovered() then
+        ui.SetTooltip(description(a)..(draft and "\nFinish or cancel your edits before selecting another alert." or ""))
+      end
     end
   end
   if found==0 then gap(12); ui.TextWrapped(search~="" and "No alerts match your search." or "A quiet watchlist. Add your first alert or explore Starter kits.") end
-  gap(8); muted(found.." of "..#(st.alerts or {}).." alerts")
+  gap(8); muted(found.." of "..#watchlist.ordered.." alerts")
   ui.EndChild()
 end
 local function details(a)
@@ -561,6 +627,14 @@ local function timer_clock(seconds)
   if n>=3600 then return string.format("%d:%02d:%02d",n//3600,n//60%60,n%60) end
   return string.format("%d:%02d",n//60,n%60)
 end
+local function timer_display_clock(timer)
+  if timer.finished then return "Done" end
+  local seconds=math.ceil(timer.remaining or 0)
+  if timer.clock_seconds~=seconds then
+    timer.clock_seconds,timer.clock_text=seconds,timer_clock(seconds)
+  end
+  return timer.clock_text
+end
 local function timer_color(timer)
   local remaining=timer.remaining or 0
   if timer.running or timer.finished then
@@ -570,7 +644,7 @@ local function timer_color(timer)
   return color(timer.color)
 end
 local function timer_status(timer)
-  if timer.running then return timer_clock(timer.remaining).." left" end
+  if timer.running then return timer_display_clock(timer).." left" end
   if timer.finished then return "Done" end
   return "Ready"
 end
@@ -657,6 +731,7 @@ local function timers()
     return
   end
   if timer_draft then timer_editor();return end
+  update_timers(st.timers)
   if primary("+ New timer") then edit_timer() end
   ui.SameLine()
   local locked=st.timers_locked==true
@@ -776,8 +851,17 @@ end
 
 local TABS={{"library","My alerts"},{"presets","Starter kits"},{"timers","Timer bars"},{"activity","Activity"},{"sharing","Share & import"},{"settings","Settings & help"}}
 ui.window("Sentinel",function()
-  P=eq.Plugin("sentinel"); if not P then return end
-  st=P.state(); if not st then return end
+  local version,legacy=poll_ui()
+  if version then
+    if (version & 1)==0 then main_version,st,watchlist=nil,nil,nil; return end
+    if main_version~=version then
+      st=P.state()
+      if st then main_version=version end
+    end
+  else
+    st,main_version=legacy,nil
+  end
+  if not st then return end
   set_timer_profile(st.timer_profile)
   if not st.open then return end
   local nc,nv=setstyles()
@@ -828,7 +912,7 @@ local function timer_alpha(layout)
 end
 local function timer_track(timer,x,y,width,height)
   local ac=timer_color(timer)
-  local track=C.notificationText or C.text or {1,1,1}
+  local track=C.notificationText or C.text or WHITE
   local fraction=clamp((timer.remaining or 0)/math.max(1,timer.run_duration or timer.duration),0,1)
   local fill=math.min(width,math.max(2*scale,width*fraction))
   local radius=math.min(3*scale,height/2)
@@ -836,7 +920,7 @@ local function timer_track(timer,x,y,width,height)
   ui.DrawRectFilled(x,y,x+fill,y+height,ac[1],ac[2],ac[3],0.96,radius)
 end
 local function timer_hud_contents(plugin,timer,_,locked)
-  local time=timer.finished and "Done" or timer_clock(timer.remaining)
+  local time=timer_display_clock(timer)
   local x,y=ui.GetCursorScreenPos()
   local width,height=ui.GetContentRegionAvail()
   if not locked and not timer.minimized then width=math.max(1,width-6*scale) end
@@ -885,7 +969,7 @@ local function group_hud_contents(plugin,timers,pane,locked)
   if ui.BeginChild("##timergrouplist",math.max(1,availw-gutter),math.max(1,availh-gutter),false,child_flags) then
     for i,timer in ipairs(timers) do
       ui.PushStyleVar(ui.StyleVar.Alpha,timer_alpha(timer))
-      local time=timer.finished and "Done" or timer_clock(timer.remaining)
+      local time=timer_display_clock(timer)
       local rx,ry=ui.GetCursorScreenPos()
       local rw=ui.GetContentRegionAvail()
       local tw,th=ui.CalcTextSize(time)
@@ -923,13 +1007,16 @@ local function timer_hud(plugin,id,title,geometry,locked,sw,sh,mouse_down,mouse_
   local w,h=clamp(saved_w*scale,minw,maxw),clamp(saved_h*scale,minh,maxh)
   if minimized then w,h=math.min(w,192*scale),math.min(52*scale,sh) end
   local posx,posy=clamp(geometry.x*sw,0,sw-w),clamp(geometry.y*sh,0,sh-h)
-  local key=table.concat({posx,posy,w,h,sw,sh,scale,tostring(minimized),tostring(locked)},":")
-  local layout=timer_layouts[id] or {}
-  local apply=layout.key~=key
+  local layout=timer_layouts[id]
+  local apply=not layout or layout.posx~=posx or layout.posy~=posy or layout.width~=w or layout.height~=h
+    or layout.sw~=sw or layout.sh~=sh or layout.scale~=scale or layout.minimized~=minimized or layout.locked~=locked
   if apply then
     ui.SetNextWindowPos(posx,posy,ui.Cond.Always)
     ui.SetNextWindowSize(w,h,ui.Cond.Always)
-    layout={key=key}
+    layout={posx=posx,posy=posy,width=w,height=h,sw=sw,sh=sh,scale=scale,minimized=minimized,locked=locked}
+  end
+  if title~=layout.title then
+    layout.title,layout.label=title,visible_label(title).."###SentinelTimer-"..id
   end
   local f=ui.WindowFlags
   local flags=f.NoCollapse+f.NoSavedSettings+f.NoScrollbar+f.NoScrollWithMouse+f.NoFocusOnAppearing+f.NoBringToFrontOnFocus
@@ -944,7 +1031,7 @@ local function timer_hud(plugin,id,title,geometry,locked,sw,sh,mouse_down,mouse_
       flags=flags+f.NoBackground
       background_alpha=0
     end
-    local title_color=C.title or C.notification or {0.08,0.09,0.11}
+    local title_color=C.title or C.notification or DARK
     background_styles=push_color(ui.Col.Border,C.border or title_color,background_alpha)
     if geometry.title_bar==false then
       flags=flags+f.NoTitleBar
@@ -957,45 +1044,66 @@ local function timer_hud(plugin,id,title,geometry,locked,sw,sh,mouse_down,mouse_
   end
   ui.SetNextWindowBgAlpha(background_alpha)
   -- ### lets the name change without changing the ImGui ID for this timer.
-  local visible=ui.Begin(visible_label(title).."###SentinelTimer-"..id,nil,flags)
+  local visible=ui.Begin(layout.label,nil,flags)
   if background_styles>0 then ui.PopStyleColor(background_styles) end
   if visible then
-    local actual_x,actual_y=ui.GetWindowPos()
-    local actual_w,actual_h=ui.GetWindowSize()
-    if not apply and not locked and layout.x and (mouse_down or mouse_released) then
-      layout.moved=layout.moved or math.abs(actual_x-layout.x)>.5 or math.abs(actual_y-layout.y)>.5
-      layout.widened=layout.widened or math.abs(actual_w-layout.w)>.5
-      layout.height_changed=layout.height_changed or math.abs(actual_h-layout.h)>.5
+    if not locked then
+      local actual_x,actual_y=ui.GetWindowPos()
+      local actual_w,actual_h=ui.GetWindowSize()
+      if not apply and layout.x and (mouse_down or mouse_released) then
+        layout.moved=layout.moved or math.abs(actual_x-layout.x)>.5 or math.abs(actual_y-layout.y)>.5
+        layout.widened=layout.widened or math.abs(actual_w-layout.w)>.5
+        layout.height_changed=layout.height_changed or math.abs(actual_h-layout.h)>.5
+      end
+      if not mouse_down and (layout.moved or layout.widened or layout.height_changed) then
+        local x=clamp(actual_x,0,math.max(0,sw-actual_w))/sw
+        local y=clamp(actual_y,0,math.max(0,sh-actual_h))/sh
+        local width=layout.widened and not minimized and clamp(actual_w/scale,160,1000) or saved_w
+        local height=layout.height_changed and not minimized and clamp(actual_h/scale,height_low,height_high) or saved_h
+        result(plugin.timer_layout(id,x,y,width,height,minimized),"Timer layout saved.")
+        layout={}
+      end
+      layout.x,layout.y,layout.w,layout.h=actual_x,actual_y,actual_w,actual_h
     end
-    if not mouse_down and (layout.moved or layout.widened or layout.height_changed) then
-      local x=clamp(actual_x,0,math.max(0,sw-actual_w))/sw
-      local y=clamp(actual_y,0,math.max(0,sh-actual_h))/sh
-      local width=layout.widened and not minimized and clamp(actual_w/scale,160,1000) or saved_w
-      local height=layout.height_changed and not minimized and clamp(actual_h/scale,height_low,height_high) or saved_h
-      result(plugin.timer_layout(id,x,y,width,height,minimized),"Timer layout saved.")
-      layout={}
-    end
-    layout.x,layout.y,layout.w,layout.h=actual_x,actual_y,actual_w,actual_h
     timer_layouts[id]=layout
     contents(plugin,data,geometry,locked)
   end
   ui.End()
   if not grouped then ui.PopStyleVar() end
 end
-local function draw_timer_hud(p,s,io)
+local function prepare_hud(s)
   set_timer_profile(s.timer_profile)
   local active,shown={},{}
   local pane=s.timers_grouped and s.timer_group_layout
   if s.in_zone and not (pane and pane.minimized and pane.title_bar==false) then
-    for _,timer in ipairs(s.timers or {}) do
-      if timer.running or timer.finished then
+    for _,timer in ipairs(s.timers or NO_ROWS) do
+      if timer.deadline or timer.running or timer.finished then
         active[#active+1]=timer
         shown[pane and "group" or timer.id]=true
       end
     end
   end
   for id in pairs(timer_layouts) do if not shown[id] then timer_layouts[id]=nil end end
+  active_timers=active
+
+  local locked=s.overlay_locked~=false
+  local overlays=s.overlays or NO_ROWS
+  local h=locked and 0 or 32
+  local signature=locked and "locked" or "unlocked"
+  for _,a in ipairs(overlays) do
+    h=h+math.max(67,(BANNER_HEIGHTS[(tonumber(a.size) or 2)+1] or 32)+38)
+    signature=signature..tostring(a.message)..tostring(a.size)
+  end
+  if #overlays==0 then h=h+90 end
+  if signature~=overlay_signature then overlay_signature,overlay_height=signature,nil end
+  banner_height=h
+end
+
+local function draw_timer_hud(p,s,io)
+  local active=active_timers
   if #active==0 or (io.width or 0)<1 or (io.height or 0)<1 then return end
+  local pane=s.timers_grouped and s.timer_group_layout
+  if not pane or not pane.minimized then update_timers(active) end
   local c,v=setstyles()
   ui.PushStyleVar(ui.StyleVar.WindowPadding,8*scale,5*scale)
   ui.PushStyleVar(ui.StyleVar.FramePadding,5*scale,3*scale)
@@ -1018,18 +1126,11 @@ end
 -- A separate, input-free banner HUD while locked. Unlocking reveals a movable
 -- placeholder so the position can be adjusted without an active alert.
 local function draw_alert_hud(p,s,io)
-  local overlays=s.overlays or {}; local locked=s.overlay_locked~=false
+  local overlays=s.overlays or NO_ROWS; local locked=s.overlay_locked~=false
   if #overlays==0 and locked then return end
   local sw,sh=io.width or 1280,io.height or 720
   local w=math.min(620,sw-32)
-  local h=not locked and 32 or 0
-  local signature=locked and "locked" or "unlocked"
-  for _,a in ipairs(overlays) do
-    h=h+math.max(67,({22,26,32,40,50})[(tonumber(a.size) or 2)+1]+38)
-    signature=signature..tostring(a.message)..tostring(a.size)
-  end
-  if #overlays==0 then h=h+90 end
-  if signature==overlay_signature and overlay_height then h=overlay_height end
+  local h=overlay_height or banner_height
   local flags=ui.WindowFlags.NoDecoration+ui.WindowFlags.NoSavedSettings+ui.WindowFlags.NoFocusOnAppearing+ui.WindowFlags.NoBringToFrontOnFocus
   if locked then flags=flags+ui.WindowFlags.NoInputs+ui.WindowFlags.NoMove end
   local c,v=setstyles()
@@ -1054,14 +1155,15 @@ local function draw_alert_hud(p,s,io)
     for i,a in ipairs(overlays) do
       local ac=color(a.color)
       local x,y=ui.GetCursorScreenPos(); local aw=ui.GetContentRegionAvail()
-      local sz=({16,20,26,34,44})[(tonumber(a.size) or 2)+1] or 26
+      local sz=BANNER_SIZES[(tonumber(a.size) or 2)+1] or 26
       ui.DrawRectFilled(x-3,y,x+1,y+sz+15,ac[1],ac[2],ac[3],1,2)
       ui.SetCursorScreenPos(x+11,y)
       ui.SetWindowFontScale(sz/18)
       ui.PushStyleColor(ui.Col.Text,ac[1],ac[2],ac[3],1)
       ui.PushTextWrapPos(0); ui.TextWrapped(a.message or "Sentinel alert"); ui.PopTextWrapPos()
       ui.PopStyleColor(); ui.SetWindowFontScale(1)
-      local remain=math.max(0,math.min(1,(tonumber(a.remaining) or 0)/math.max(0.01,tonumber(a.duration) or 4)))
+      local seconds=status and a.expires and (a.expires-clock_now())/1000 or tonumber(a.remaining) or 0
+      local remain=clamp(seconds/math.max(0.01,tonumber(a.duration) or 4),0,1)
       local bx,by=ui.GetCursorScreenPos()
       if C.notificationText then local track=C.notificationText;ui.DrawRectFilled(bx,by+3,bx+aw,by+5,track[1],track[2],track[3],0.18,1) end
       ui.DrawRectFilled(bx,by+3,bx+aw*remain,by+5,ac[1],ac[2],ac[3],0.8,1)
@@ -1069,7 +1171,6 @@ local function draw_alert_hud(p,s,io)
     end
     local _,content_end_y=ui.GetCursorScreenPos()
     overlay_height=content_end_y-content_start_y+22
-    overlay_signature=signature
     if not locked then
       if ui.IsWindowHovered() and ui.IsMouseDown(0) then overlay_dragged=true end
       if overlay_dragged and ui.IsMouseReleased(0) then
@@ -1084,9 +1185,28 @@ local function draw_alert_hud(p,s,io)
 end
 
 ui.window("Sentinel overlay",function()
-  local p=eq.Plugin("sentinel"); if not p then return end
-  local s=p.state(); if not s then return end
+  local version,legacy=poll_ui()
+  local s
+  if version then
+    if (version & 2)==0 then
+      if hud_state then
+        hud_version,hud_state,active_timers=nil,nil,NO_ROWS
+        timer_layouts={}
+        overlay_dragged,overlay_signature,overlay_height=false,nil,nil
+      end
+      return
+    end
+    if hud_version~=version then
+      hud_state=P.hud()
+      if hud_state then hud_version=version; prepare_hud(hud_state) end
+    end
+    s=hud_state
+  else
+    s,hud_version,hud_state=legacy,nil,nil
+    if s then prepare_hud(s) end
+  end
+  if not s then return end
   local io=ui.GetIO()
-  draw_timer_hud(p,s,io)
-  draw_alert_hud(p,s,io)
+  draw_timer_hud(P,s,io)
+  draw_alert_hud(P,s,io)
 end)
