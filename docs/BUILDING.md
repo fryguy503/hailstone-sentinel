@@ -15,7 +15,7 @@ python tools/package.py --build-dir build --version 1.0.0 --platform windows-x64
 
 The Release DLL uses the static MSVC runtime. The output contains a deterministic ZIP and its platform manifest. Do not commit build output or private signing keys. Optional `--sign-tool <hailstone_sign>` and `--sign-key <existing-secret-file>` sign the final manifests; keep using the same key after players pin it.
 
-For another SDK snapshot, set `-DHAILSTONE_SDK_DIR=/path/to/hailstone/sdk`. Build against the same ABI as the client. The included header is ABI 3, from Hailstone commit `9f6226a86982380440da561cf80dbc2e86868674`.
+For another SDK snapshot, set `-DHAILSTONE_SDK_DIR=/path/to/hailstone/sdk`. The release uses ABI 3 for compatibility with older clients. ABI 4 clients still support the Lua panels because they use the public plugin bridge. The included header is ABI 3, from Hailstone commit `9f6226a86982380440da561cf80dbc2e86868674`.
 
 Linux x64 uses the same CMake build and CTest commands; `-G Ninja` is optional. Release CI uses Ubuntu 22.04. The bundled miniaudio backend dynamically discovers system audio libraries, so there is no extra addon audio library to install. Optional speech requires a system `espeak-ng` or `espeak` executable.
 

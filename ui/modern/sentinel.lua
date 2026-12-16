@@ -71,7 +71,9 @@ local function poll_ui()
   if status_frame~=frame then
     status_frame=frame
     if not P then
-      local plugin=eq.Plugin("sentinel")
+      -- Hailstone 0.7.0 and 0.7.1 exposed the plugin bridge only under its former name.
+      local client=hs or eq
+      local plugin=client.Plugin("sentinel")
       if plugin then
         -- The host creates a closure for each member lookup on the plugin proxy.
         P={state=plugin.state,ui_status=plugin.ui_status,hud=plugin.hud,ui_time=plugin.ui_time,

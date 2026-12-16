@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- Restore the manager, timers and alert overlays in Modern and Gamepad after Hailstone removed the `eq` global. Both interfaces now use `hs` and retain support for clients before 0.7.2.
+
 ## 1.0.1
 
 - Share a lightweight visibility check between the manager and HUD and reuse their data between changes. This cuts idle UI time and Lua allocations in Modern and Gamepad.

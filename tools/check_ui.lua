@@ -191,7 +191,7 @@ function p.timer_layout(id,x,y,width,height,minimized)
   t.x,t.y,t.width,t.height,t.minimized=x,y,width,height,minimized
   return {ok=true}
 end
-eq={Plugin=function() return p end}
+hs={Plugin=function(name) assert(name=="sentinel"); return p end}
 assert(loadfile(arg[1] or 'ui/modern/sentinel.lua'))()
 local function frame(button,combo)
   frames=frames+1
@@ -388,7 +388,7 @@ function p.ui_status() status_calls=status_calls+1;return token end
 function p.state() state_calls=state_calls+1;return state end
 function p.hud() hud_calls=hud_calls+1;return state end
 function p.ui_time() clock_calls=clock_calls+1;return ms end
-function eq.Plugin() provider_calls=provider_calls+1;return p end
+function hs.Plugin(name) assert(name=="sentinel");provider_calls=provider_calls+1;return p end
 assert(loadfile(arg[1] or 'ui/modern/sentinel.lua'))()
 state.open=false
 frame();frame()
@@ -410,4 +410,10 @@ assert(texts.Done and not texts['Active banner'] and hud_calls==2,'banner expire
 token=16;frame();assert(not drawn_windows['Timed###SentinelTimer-timed'],'idle status hides the timer without a snapshot')
 token=18;state.overlays={{message='New banner',size=2,duration=4,expires=16100}};state.timers={};frame()
 assert(texts['New banner'] and hud_calls==3,'new HUD work wakes the idle callback')
+-- Clients before 0.7.2 offered only the old global.
+eq,hs=hs,nil
+assert(loadfile(arg[1] or 'ui/modern/sentinel.lua'))()
+token=0
+frame()
+assert(provider_calls==2,'old clients can still find the plugin')
 print('UI flow check passed: '..frames..' main/overlay frames; balanced styles and windows.')

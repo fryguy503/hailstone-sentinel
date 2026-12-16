@@ -46,4 +46,4 @@ function p.export() return '{\n  "format": "hailstone-sentinel",\n  "version": 1
 function p.inspect() return {ok=true,alerts={a,b}} end
 function p.import() return {ok=true,count=2} end
 function p.settings(s) for k,v in pairs(s) do state[k]=v end;return {ok=true} end
-eq={Plugin=function() return p end}
+hs={Plugin=function() return p end}
