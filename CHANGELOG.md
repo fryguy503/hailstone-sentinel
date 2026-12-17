@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.3
+
+- Let Lifeline request local healing alerts through Sentinel. Turn on the integration in Lifeline and choose banners, chimes or speech. Sentinel respects Master Pause and Quiet mode.
+
 ## 1.0.2
 
 - Restore the manager, timers and alert overlays in Modern and Gamepad after Hailstone removed the `eq` global. Both interfaces now use `hs` and retain support for clients before 0.7.2.

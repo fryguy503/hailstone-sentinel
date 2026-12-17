@@ -37,6 +37,11 @@ fs::path folder;
 fs::path window_preferences;
 bool open=false, delivering=false, initialized=false, load_failed=false;
 bool profile_pending = true;
+bool notify_registered = false;
+constexpr std::array<std::string_view, 8> lifeline_events = {
+    "turn", "due", "missed", "cover", "sos", "offer", "ready", "test"
+};
+std::array<uint64_t, lifeline_events.size()> lifeline_cooldowns{};
 uint64_t revision=0, last_poll=0, next_id=0;
 uint64_t ui_revision = 0, next_overlay_expiry = 0;
 uint64_t timer_profile = 0, next_timer_id = 0;
@@ -292,7 +297,10 @@ void clear_overlays() {
         ++ui_revision;
     }
 }
-void cancel_activity() {engine.reset();buff_types.clear();clear_overlays();if(audio)audio->cancel();}
+void cancel_activity() {
+    lifeline_cooldowns.fill(0);
+    engine.reset();buff_types.clear();clear_overlays();if(audio)audio->cancel();
+}
 void select_timer_profile(const fs::path& next) {
     if (next == folder) return;
     timer_runs.clear();
@@ -871,9 +879,66 @@ int ui_dispatch(void* user,const HailstoneArgs* args,HailstoneOut* out) noexcept
     catch(const std::exception& ex){try{output(out,failure(ex.what()));}catch(...){}return 1;}
     catch(...){try{output(out,failure("Unexpected error"));}catch(...){}return 1;}
 }
+std::string_view notify_status() {
+    if (!initialized || profile_pending || load_failed || folder.empty() ||
+        !snapshot.in_zone || !snapshot.alive || snapshot.character.empty()) return "v1:unavailable";
+    return engine.config.value("enabled", false) ? "v1:ready" : "v1:paused";
+}
+
+int notify_tlo(void*, const char* index, const char* member, const char* member_index, HailstoneValue* out) noexcept {
+    try {
+        if (!out || (index && *index) || (member_index && *member_index)) return 0;
+        if (member && *member && std::string_view(member) != "Status") return 0;
+        *out = {};
+        out->kind = HAILSTONE_STRING;
+        out->s = notify_status().data(); // Only string literals cross the SDK boundary.
+        return 1;
+    } catch (...) { return 0; }
+}
+
+// Local command only. Accept a fixed vocabulary so neither incoming chat nor a
+// shared healing plan can provide arbitrary speech, file paths or timer actions.
+void lifeline_notification(std::istringstream& input, std::string_view line) {
+    if (line.size() > 96 || line.find_first_of("\r\n\t\v\f") != std::string_view::npos ||
+        notify_status() != "v1:ready") return;
+    std::string source, event, style, subject, extra;
+    if (!(input >> source >> event >> style >> subject) || input >> extra || source != "lifeline") return;
+    const auto it = std::find(lifeline_events.begin(), lifeline_events.end(), event);
+    if (it == lifeline_events.end() || (style != "banner" && style != "chime" && style != "voice")) return;
+    const bool named = subject != "-";
+    if (named && (event == "test" || subject.size() > 32 || !std::all_of(subject.begin(), subject.end(),
+        [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }))) return;
+
+    // One of each event and at most four banners per rolling second. Never
+    // queue an old heal cue for later delivery.
+    const auto now = now_ms();
+    auto& until = lifeline_cooldowns[static_cast<size_t>(it - lifeline_events.begin())];
+    if (until > now || std::count_if(lifeline_cooldowns.begin(), lifeline_cooldowns.end(),
+        [now](uint64_t end) { return end > now; }) >= 4) return;
+    until = now + 1000;
+
+    const std::string target = named ? " on " + subject : "";
+    std::string message;
+    if (event == "turn") message = "Your turn" + target;
+    else if (event == "due") message = "Heal due" + target;
+    else if (event == "missed") message = named ? subject + " missed a turn" : "Missed turn";
+    else if (event == "cover") message = named ? "Cover " + subject : "Cover this turn";
+    else if (event == "sos") message = "Extra heals" + target;
+    else if (event == "offer") message = named ? "Hotkeys from " + subject : "New Lifeline hotkeys";
+    else if (event == "ready") message = "All healers ready";
+    else message = "Lifeline notifications are ready";
+
+    const bool urgent = event == "missed" || event == "sos" || event == "cover";
+    const Json alert = {{"chat", false}, {"overlay", true}, {"sound", style == "chime"},
+        {"speech", style == "voice"}, {"tone", "chime"}, {"volume", 75}, {"color", urgent ? "orange" : "cyan"},
+        {"duration", 2.0}, {"size", 2}};
+    deliver({"lifeline-" + event, "Lifeline", message, message, alert, now, event == "test"});
+}
+
 void command(void*,const char* line) noexcept {
     try {
         std::istringstream input(line?line:"");std::string op;input>>op;
+        if (op == "notify") { lifeline_notification(input, line); return; }
         if(op.empty()||op=="show"){
             const auto result=set_window_open(true);
             if(!result.value("ok",false))say(result.value("error",std::string{}));
@@ -903,7 +968,9 @@ HAILSTONE_API void InitializePlugin() noexcept {
 #ifndef SENTINEL_NO_AUDIO
         audio=std::make_unique<sentinel::Audio>();
 #endif
-        host->add_command(host->host,"/sentinel",command,nullptr);
+        if (host->add_command(host->host,"/sentinel",command,nullptr) &&
+            HAILSTONE_HOST_HAS(host, add_tlo) && HAILSTONE_HOST_HAS(host, remove_tlo))
+            notify_registered = host->add_tlo(host->host, "SentinelNotify", notify_tlo, nullptr) != 0;
         static std::array kinds = {Ui::State, Ui::Action, Ui::Save, Ui::Preview, Ui::Export, Ui::Inspect, Ui::Import,
             Ui::Settings, Ui::TimerSave, Ui::TimerAction, Ui::TimerLayout, Ui::UiStatus, Ui::Hud, Ui::UiTime};
         static_assert(kinds.size() == ui_names.size());
@@ -913,7 +980,10 @@ HAILSTONE_API void InitializePlugin() noexcept {
     }catch(...){log_error("Initialize");}
 }
 HAILSTONE_API void ShutdownPlugin() noexcept {
-    try {cancel_activity();audio.reset();if(host&&initialized){host->remove_command(host->host,"/sentinel");
+    try {cancel_activity();audio.reset();if(host&&initialized){
+        if (notify_registered) host->remove_tlo(host->host, "SentinelNotify");
+        notify_registered = false;
+        host->remove_command(host->host,"/sentinel");
         for (const auto* name : ui_names) host->remove_ui_function(host->host, name);}
         timer_runs.clear();
         initialized=false;folder.clear();snapshot={};history.clear();overlays.clear();}

@@ -86,10 +86,12 @@ void append(HailstoneOut* out, Json value) {
 struct Fixture {
     struct Function { HailstoneUiFn fn; void* user; };
     struct Command { HailstoneCommandFn fn; void* user; };
+    struct Tlo { HailstoneTloFn fn; void* user; };
     PluginHostApi api{};
     HailstonePlayer player{};
     std::map<std::string, Function> functions;
     std::map<std::string, Command> commands;
+    std::map<std::string, Tlo> tlos;
     std::map<uint32_t, HailstoneSpawn> spawns;
     std::map<uint32_t, HailstoneBuff> buffs;
     std::set<uint32_t> failed_buff_slots;
@@ -136,6 +138,11 @@ struct Fixture {
             auto& f = of(h); f.same_thread(); f.commands[name] = {fn, user}; return 1;
         };
         api.remove_command = [](void* h, const char* name) { auto& f = of(h); f.same_thread(); f.commands.erase(name); };
+        api.add_tlo = [](void* h, const char* name, HailstoneTloFn fn, void* user) {
+            auto& f = of(h); f.same_thread();
+            return f.tlos.emplace(name, Tlo{fn, user}).second ? 1 : 0;
+        };
+        api.remove_tlo = [](void* h, const char* name) { auto& f = of(h); f.same_thread(); f.tlos.erase(name); };
         api.add_ui_function = [](void* h, const char* name, HailstoneUiFn fn, void* user) {
             auto& f = of(h); f.same_thread(); f.functions[name] = {fn, user}; return 1;
         };
@@ -256,6 +263,11 @@ struct Fixture {
         return out.root;
     }
     Json state() { return call("state"); }
+    Json notify_status(const char* member = "Status", const char* index = "", const char* member_index = "") {
+        const auto& tlo = tlos.at("SentinelNotify");
+        HailstoneValue value{};
+        return tlo.fn(tlo.user, index, member, member_index, &value) ? from_value(value) : Json(nullptr);
+    }
     Json action(const std::string& op, const std::string& id = "") { return call("action", Json::array({op, id})); }
     void commandline(const std::string& args) {
         auto found = commands.find("/sentinel");
@@ -315,6 +327,81 @@ void actions_and_persistence() {
     f.choose("Alice");
     all = f.state().at("alerts");
     check(std::any_of(all.begin(), all.end(), [&](const Json& rule) { return rule.value("id", "") == id; }), "returning character reloads its own rule");
+}
+
+void lifeline_notifications() {
+    Fixture f;
+    f.start();
+    check(f.notify_status() == "v1:ready" && f.notify_status(nullptr) == "v1:ready", "service discovery");
+    check(f.notify_status("Unknown").is_null() && f.notify_status("Status", "X").is_null() &&
+        f.notify_status("Status", "", "X").is_null(), "only unindexed status is readable");
+    const auto before = f.state();
+    f.chat.clear();
+    for (const char* invalid : {"notify", "notify other due banner Alice", "notify lifeline misc voice Alice",
+        "notify lifeline turn file Alice", "notify lifeline turn voice", "notify lifeline due voice Alice Bob",
+        "notify lifeline turn voice Alice/cast", "notify lifeline offer voice ${Me.Name}",
+        "notify lifeline due banner Alice2", "notify lifeline test voice Alice", "notify lifeline due banner Alice\n",
+        "notify lifeline turn banner abcdefghijklmnopqrstuvwxyzabcdefg"})
+        f.commandline(invalid);
+    OnIncomingChat("/sentinel notify lifeline turn voice Alice", 0);
+    check(f.state().at("history").empty() && f.chat.empty(), "invalid requests and incoming chat stay silent");
+
+    f.commandline("notify lifeline turn banner Thorne");
+    f.commandline("notify lifeline turn voice Thorne");
+    f.commandline("notify lifeline turn chime Other");
+    f.commandline("notify lifeline due chime Thorne");
+    f.commandline("notify lifeline missed voice Aldren");
+    f.commandline("notify lifeline cover banner Thorne");
+    f.commandline("notify lifeline sos banner Thorne");
+    auto state = f.state();
+    const auto& h = state.at("history");
+    check(h.size() == 4 && h[0].at("message") == "Your turn on Thorne" && h[1].at("message") == "Heal due on Thorne" &&
+        h[2].at("message") == "Aldren missed a turn" && h[3].at("message") == "Cover Thorne",
+        "duplicate events and excess requests are dropped within a second");
+    check(state.at("overlays").size() == 4 && h[0].at("test") == false && h[0].at("name") == "Lifeline" &&
+        h[3].at("color") == "orange", "ordinary delivery includes live history and banners");
+    f.tick();
+    f.commandline("notify lifeline sos voice Thorne");
+    f.commandline("notify lifeline offer chime Aldren");
+    f.commandline("notify lifeline ready banner -");
+    f.commandline("notify lifeline test banner -");
+    state = f.state();
+    const auto& events = state.at("history");
+    check(events.size() == 8 && events[4].at("message") == "Extra heals on Thorne" &&
+        events[5].at("message") == "Hotkeys from Aldren" && events[6].at("message") == "All healers ready" &&
+        events[7].at("test") == true, "resume after cooldown and label explicit previews");
+    check(state.at("alerts") == before.at("alerts") && state.at("timers") == before.at("timers") &&
+        state.at("revision") == before.at("revision") && f.chat.empty() && f.errors.empty(),
+        "no chat, timer, library or settings changes from the local service");
+    f.tick();
+    check(f.call("settings", Json::array({Json{{"quiet", true}}})).value("ok", false), "enable Quiet mode");
+    f.commandline("notify lifeline turn voice -");
+    state = f.state();
+    check(state.at("quiet") == true && state.at("overlays").back().at("message") == "Your turn",
+        "Quiet mode keeps visual notifications");
+    check(f.action("off").value("ok", false) && f.notify_status() == "v1:paused", "pause advertised");
+    f.commandline("notify lifeline sos voice Thorne");
+    f.commandline("notify lifeline test chime -");
+    check(f.state().at("history").size() == 9 && f.state().at("overlays").empty(), "pause also blocks service tests");
+    check(f.action("on").value("ok", false), "resume alert delivery");
+    f.player.cur_hp = 0; f.tick();
+    check(f.notify_status() == "v1:unavailable", "dead character is unavailable");
+    f.commandline("notify lifeline due voice Thorne");
+    f.player.cur_hp = f.player.max_hp; f.tick();
+    OnBeginZone();
+    check(f.notify_status() == "v1:unavailable", "zoning is unavailable");
+    f.commandline("notify lifeline due voice Thorne");
+    f.profile_available = false; OnZoned();
+    check(f.notify_status() == "v1:unavailable", "pending character profile is unavailable");
+    f.commandline("notify lifeline due voice Thorne");
+    f.profile_available = true; f.tick();
+    check(f.notify_status() == "v1:ready" && f.state().at("history").size() == 9,
+        "resume after profile resolves without replay");
+    f.stop();
+    check(f.tlos.empty() && f.commands.empty(), "unload removes command and service");
+    f.tlos["SentinelNotify"] = {nullptr, nullptr};
+    f.start(); f.stop();
+    check(f.tlos.size() == 1 && f.tlos.at("SentinelNotify").fn == nullptr, "preserve another owner's TLO");
 }
 
 void sharing_and_validation() {
@@ -990,6 +1077,7 @@ int main() {
         ui_snapshots_change_when_visible_content_changes();
         idle_observation_avoids_unused_host_reads();
         chat_can_start_a_timer_and_complete_a_second_rule();
+        lifeline_notifications();
         std::cout << "Plugin integration checks passed: " << checks << '\n';
         return 0;
     } catch (const std::exception& e) {
