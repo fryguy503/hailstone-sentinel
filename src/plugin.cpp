@@ -38,8 +38,9 @@ fs::path window_preferences;
 bool open=false, delivering=false, initialized=false, load_failed=false;
 bool profile_pending = true;
 bool notify_registered = false;
-constexpr std::array<std::string_view, 8> lifeline_events = {
-    "turn", "due", "missed", "cover", "sos", "offer", "ready", "test"
+constexpr std::array<std::string_view, 12> lifeline_events = {
+    "turn", "due", "missed", "cover", "sos", "offer", "ready", "test",
+    "check", "declined", "requested", "confirmed"
 };
 std::array<uint64_t, lifeline_events.size()> lifeline_cooldowns{};
 uint64_t revision=0, last_poll=0, next_id=0;
@@ -926,9 +927,13 @@ void lifeline_notification(std::istringstream& input, std::string_view line) {
     else if (event == "sos") message = "Extra heals" + target;
     else if (event == "offer") message = named ? "Hotkeys from " + subject : "New Lifeline hotkeys";
     else if (event == "ready") message = "All healers ready";
+    else if (event == "check") message = named ? "Ready check from " + subject : "Answer the ready check";
+    else if (event == "declined") message = named ? subject + " is not ready" : "Ready check declined";
+    else if (event == "requested") message = named ? "Cover requested for " + subject : "Cover requested";
+    else if (event == "confirmed") message = named ? subject + " accepted cover" : "Cover confirmed";
     else message = "Lifeline notifications are ready";
 
-    const bool urgent = event == "missed" || event == "sos" || event == "cover";
+    const bool urgent = event == "missed" || event == "sos" || event == "cover" || event == "requested";
     const Json alert = {{"chat", false}, {"overlay", true}, {"sound", style == "chime"},
         {"speech", style == "voice"}, {"tone", "chime"}, {"volume", 75}, {"color", urgent ? "orange" : "cyan"},
         {"duration", 2.0}, {"size", 2}};

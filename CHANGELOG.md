@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.4
+
+- Add optional Lifeline alerts for a ready check, a healer who answers Not ready, a request to cover one turn and confirmation that the backup accepted.
+
 ## 1.0.3
 
 - Let Lifeline request local healing alerts through Sentinel. Turn on the integration in Lifeline and choose banners, chimes or speech. Sentinel respects Master Pause and Quiet mode.

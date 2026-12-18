@@ -122,11 +122,13 @@ python tools/convert_legacy.py path/to/CitadelCharacter.ini --out sentinel-impor
 
 With Sentinel 1.0.3 or later loaded, open **Alerts** in a compatible Lifeline build and turn on **Use Sentinel when available** to see your turn, heal deadlines, missed turns, backup and emergency calls, incoming hotkeys and team readiness. Pick banners alone or add a chime or speech. **Quiet mode** silences audio. **Master Pause** stops these notifications, including Lifeline’s service preview. Notifications stop while zoning, while dead or while waiting for a character profile. Missed cues never replay on resume.
 
+With Sentinel 1.0.4 and Lifeline 0.7.0, you can also enable ready checks and cover replies in **/lifeline alerts**. The opener sees who declined a check. The backup sees who needs cover. Everyone else sees who accepted. A request leaves the original healer responsible until the backup accepts.
+
 The service shows two-second local banners and records them in Sentinel history. It keeps your saved alerts and timers unchanged. All notifications stay on this client. The service sends no game chat and never casts. If you previously enabled chat-pattern alerts for the same events, disable those rules to avoid duplicate reminders.
 
 For integration, Lifeline reads `SentinelNotify.Status` and sends a local command only for `v1:ready`. Other responses are `v1:paused` and `v1:unavailable`. An absent result can indicate an older build, an unloaded plugin or restricted TLO access. Sentinel 1.0.2 and earlier lack this service.
 
-The command format is `/sentinel notify lifeline <event> <style> <subject>`. The event is `turn`, `due`, `missed`, `cover`, `sos`, `offer`, `ready` or `test`. Choose `banner`, `chime` or `voice`. Use a character name of 1–32 ASCII letters, or `-` for no name. Use `/sentinel notify lifeline test banner -` for a preview. Only the preview is marked as a test. The service drops repeats of each event within one second and allows at most four notifications per rolling second. The command accepts no free-form message text.
+The command format is `/sentinel notify lifeline <event> <style> <subject>`. The event is `turn`, `due`, `missed`, `cover`, `sos`, `offer`, `ready`, `check`, `declined`, `requested`, `confirmed` or `test`. Choose `banner`, `chime` or `voice`. Use a character name of 1–32 ASCII letters, or `-` for no name. Use `/sentinel notify lifeline test banner -` for a preview. Only the preview is marked as a test. The service drops repeats of each event within one second and allows at most four notifications per rolling second. The command accepts no free-form message text.
 
 ## Compatibility and validation
 

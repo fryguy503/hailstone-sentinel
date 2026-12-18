@@ -397,6 +397,17 @@ void lifeline_notifications() {
     f.profile_available = true; f.tick();
     check(f.notify_status() == "v1:ready" && f.state().at("history").size() == 9,
         "resume after profile resolves without replay");
+    f.commandline("notify lifeline check banner Liora");
+    f.commandline("notify lifeline declined voice Aldren");
+    f.commandline("notify lifeline requested chime Aldren");
+    f.commandline("notify lifeline confirmed banner Brom");
+    state = f.state();
+    const auto& coordination = state.at("history");
+    check(coordination.size() == 13 && coordination[9].at("message") == "Ready check from Liora" &&
+        coordination[10].at("message") == "Aldren is not ready" &&
+        coordination[11].at("message") == "Cover requested for Aldren" && coordination[11].at("color") == "orange" &&
+        coordination[12].at("message") == "Brom accepted cover" && f.chat.empty(),
+        "ready checks and backup responses are distinct local cues");
     f.stop();
     check(f.tlos.empty() && f.commands.empty(), "unload removes command and service");
     f.tlos["SentinelNotify"] = {nullptr, nullptr};
